@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { BaseScatterSystem, BaseScatterConfig, ChunkData } from '../core';
-import { SeededRandom } from '../utils';
+import { BaseScatterSystem, BaseScatterConfig, ChunkData, SurfaceSampler } from '../core';
+import { SeededRandom, clampNormalTilt } from '../utils';
 
 /**
  * Configuration for spline-based scatter
@@ -28,6 +28,8 @@ export interface SplineScatterConfig extends BaseScatterConfig {
   upVector?: THREE.Vector3;
   /** Custom offset function based on t (0-1) */
   offsetCurve?: (t: number) => number;
+  /** Optional surface sampler to project spline instances onto terrain/mesh height & normal */
+  surfaceSampler?: SurfaceSampler;
 }
 
 /**
@@ -45,6 +47,7 @@ export class SplineScatterSystem extends BaseScatterSystem {
   private followTangent: boolean;
   private upVector: THREE.Vector3;
   private offsetCurve?: (t: number) => number;
+  private surfaceSampler?: SurfaceSampler;
 
   private splinePoints: THREE.Vector3[] = [];
   private splineTangents: THREE.Vector3[] = [];
@@ -64,6 +67,7 @@ export class SplineScatterSystem extends BaseScatterSystem {
     this.followTangent = config.followTangent ?? true;
     this.upVector = config.upVector ?? new THREE.Vector3(0, 1, 0);
     this.offsetCurve = config.offsetCurve;
+    this.surfaceSampler = config.surfaceSampler;
 
     this.init();
   }
@@ -232,9 +236,6 @@ export class SplineScatterSystem extends BaseScatterSystem {
       const bank = this.bankAngle * Math.sin(t * Math.PI * 2);
 
       for (let w = 0; w < this.distributionsPerSegment; w++) {
-        const instanceId = this.instancePool.acquire();
-        if (instanceId === null) break;
-
         const position = point.clone();
 
         if (this.width > 0 && this.distributionsPerSegment > 1) {
@@ -248,23 +249,60 @@ export class SplineScatterSystem extends BaseScatterSystem {
           position.add(binormal.clone().multiplyScalar(customOffset));
         }
 
+        let surfaceNormal: THREE.Vector3 | undefined;
+        let slope = 0;
+        if (this.surfaceSampler) {
+          const sampled = this.surfaceSampler(position.x, position.z);
+          if (!sampled) continue;
+          position.y = sampled.y;
+          if (sampled.normal) {
+            surfaceNormal = sampled.normal.clone().normalize();
+            slope = THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(surfaceNormal.y, -1, 1)));
+          }
+        }
+
+        const weight = this.evaluatePlacementWeight(position.x, position.y, position.z, slope, chunk.noiseGenerator!);
+        if (!this.passesPlacementWeight(weight, position.x, position.z, rng)) continue;
+
+        const instanceId = this.instancePool.acquire();
+        if (instanceId === null) break;
+
         const rotation = new THREE.Euler();
 
         if (this.followTangent) {
+          const upAxis = surfaceNormal && this.config.alignToNormal
+            ? (() => {
+              const clamped = clampNormalTilt(surfaceNormal.x, surfaceNormal.y, surfaceNormal.z, this.config.tiltLimit);
+              return new THREE.Vector3(clamped.x, clamped.y, clamped.z);
+            })()
+            : binormal;
           const quaternion = new THREE.Quaternion();
           const matrix = new THREE.Matrix4().lookAt(
             new THREE.Vector3(0, 0, 0),
             tangent,
-            binormal
+            upAxis
           );
           quaternion.setFromRotationMatrix(matrix);
           rotation.setFromQuaternion(quaternion);
           rotation.z += bank;
+        } else if (surfaceNormal && this.config.alignToNormal) {
+          const clamped = clampNormalTilt(surfaceNormal.x, surfaceNormal.y, surfaceNormal.z, this.config.tiltLimit);
+          const q = new THREE.Quaternion().setFromUnitVectors(
+            new THREE.Vector3(0, 1, 0),
+            new THREE.Vector3(clamped.x, clamped.y, clamped.z),
+          );
+          rotation.setFromQuaternion(q);
         }
 
         rotation.y += rng.range(...this.config.rotationRange);
 
-        const baseScale = rng.range(...this.config.scaleRange);
+        let baseScale = rng.range(...this.config.scaleRange);
+        if (this.config.scaleByDensity > 0) {
+          baseScale *= THREE.MathUtils.lerp(1, Math.max(0.15, weight), this.config.scaleByDensity);
+        }
+        if (this.config.scaleBySlope > 0) {
+          baseScale *= Math.max(0.15, 1 - THREE.MathUtils.clamp(slope / 90, 0, 1) * this.config.scaleBySlope);
+        }
         const scale = new THREE.Vector3(baseScale, baseScale, baseScale);
 
         position.y += this.config.heightOffset;

@@ -5,7 +5,7 @@ import { SeededRandom } from '../utils';
 /**
  * Configuration for radial scatter
  */
-export interface RadialScatterConfig extends BaseScatterConfig {
+export interface RadialScatterConfig extends Omit<BaseScatterConfig, 'heightRange'> {
   /** Center point of the radial distribution */
   center: THREE.Vector3;
   /** Inner radius (creates a hole in the middle) */
@@ -35,7 +35,7 @@ export class RadialScatterSystem extends BaseScatterSystem {
   private radialDensityFalloff: number;
 
   constructor(config: RadialScatterConfig) {
-    super(config);
+    super({ ...config, heightRange: undefined });
     this.center = config.center;
     this.innerRadius = config.innerRadius;
     this.outerRadius = config.outerRadius;

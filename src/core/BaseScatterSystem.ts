@@ -1,7 +1,15 @@
 import * as THREE from 'three';
 import { BaseScatterConfig, RequiredScatterConfig } from './types';
 import { ChunkData } from './ChunkData';
-import { InstancePool, PerlinNoise, SeededRandom, clampNormalTilt, composeAlignedYaw } from '../utils';
+import {
+  InstancePool,
+  PerlinNoise,
+  SeededRandom,
+  clampNormalTilt,
+  composeAlignedYaw,
+  evaluatePlacementBand,
+  evaluateProximityMasks,
+} from '../utils';
 import { MeshToInstancedMeshConverter } from '../converter/MeshToInstancedMeshConverter';
 
 // Camera reference passed during update
@@ -65,7 +73,9 @@ export abstract class BaseScatterSystem extends THREE.Group {
       randomSeed: config.randomSeed ?? Date.now(),
       showChunksDebug: config.showChunksDebug ?? false,
       noiseDistribution: { ...defaultNoiseConfig, ...(config.noiseDistribution || {}) },
-      events: config.events ?? {}
+      events: config.events ?? {},
+      scaleByDensity: Math.max(0, Math.min(1, config.scaleByDensity ?? 0)),
+      scaleBySlope: Math.max(0, Math.min(1, config.scaleBySlope ?? 0)),
     } as RequiredScatterConfig;
 
     this.instancePool = new InstancePool(this.config.maxInstances);
@@ -673,6 +683,62 @@ export abstract class BaseScatterSystem extends THREE.Group {
   }
 
   /**
+   * Evaluate combined placement weight (0..1) from noise, density map, height/slope bands, and proximity masks.
+   */
+  protected evaluatePlacementWeight(
+    x: number,
+    y: number,
+    z: number,
+    slopeDegrees: number,
+    noise: PerlinNoise
+  ): number {
+    if (this.config.noiseDistribution.enabled) {
+      const noiseValue = this.getNoiseValue(x, z, noise);
+      if (noiseValue < this.config.noiseDistribution.threshold) {
+        return 0;
+      }
+    }
+
+    let weight = THREE.MathUtils.clamp(this.sampleDensityMap(x, z), 0, 1);
+    if (weight <= 0) return 0;
+
+    if (this.config.heightRange) {
+      weight *= evaluatePlacementBand(y, this.config.heightRange);
+      if (weight <= 0) return 0;
+    }
+
+    if (this.config.slopeRange) {
+      weight *= evaluatePlacementBand(slopeDegrees, this.config.slopeRange);
+      if (weight <= 0) return 0;
+    }
+
+    if (this.config.proximityMasks?.length) {
+      weight *= evaluateProximityMasks(x, y, z, this.config.proximityMasks);
+      if (weight <= 0) return 0;
+    }
+
+    return THREE.MathUtils.clamp(weight, 0, 1);
+  }
+
+  protected passesPlacementWeight(
+    weight: number,
+    x: number,
+    z: number,
+    rng?: SeededRandom
+  ): boolean {
+    if (weight <= 0) return false;
+    if (weight >= 1) return true;
+
+    if (rng) {
+      return rng.next() <= weight;
+    }
+
+    const hashed = Math.sin((x * 12.9898) + (z * 78.233) + this.config.randomSeed) * 43758.5453;
+    const pseudoRandom = hashed - Math.floor(hashed);
+    return pseudoRandom <= weight;
+  }
+
+  /**
    * Check if instance should be placed at position based on noise
    */
   protected shouldPlaceInstance(x: number, z: number, noise: PerlinNoise, rng?: SeededRandom): boolean {
@@ -684,16 +750,7 @@ export abstract class BaseScatterSystem extends THREE.Group {
     }
 
     const densityValue = THREE.MathUtils.clamp(this.sampleDensityMap(x, z), 0, 1);
-    if (densityValue <= 0) return false;
-    if (densityValue >= 1) return true;
-
-    if (rng) {
-      return rng.next() <= densityValue;
-    }
-
-    const hashed = Math.sin((x * 12.9898) + (z * 78.233) + this.config.randomSeed) * 43758.5453;
-    const pseudoRandom = hashed - Math.floor(hashed);
-    return pseudoRandom <= densityValue;
+    return this.passesPlacementWeight(densityValue, x, z, rng);
   }
 
   /**
@@ -703,7 +760,9 @@ export abstract class BaseScatterSystem extends THREE.Group {
     position: THREE.Vector3,
     rng: SeededRandom,
     normal?: THREE.Vector3,
-    noiseGen?: PerlinNoise
+    noiseGen?: PerlinNoise,
+    placementWeight: number = 1,
+    slopeDegrees: number = 0
   ): { position: THREE.Vector3; rotation: THREE.Euler; scale: THREE.Vector3 } {
     position.y += this.config.heightOffset;
 
@@ -727,6 +786,16 @@ export abstract class BaseScatterSystem extends THREE.Group {
       const variation = this.config.noiseDistribution.scaleVariation;
       const scaleMod = 1.0 + (noiseVal * 2.0 - 1.0) * variation;
       baseScale *= Math.max(0.01, scaleMod);
+    }
+
+    if (this.config.scaleByDensity > 0) {
+      const densityScale = THREE.MathUtils.lerp(1, Math.max(0.15, placementWeight), this.config.scaleByDensity);
+      baseScale *= densityScale;
+    }
+
+    if (this.config.scaleBySlope > 0) {
+      const slopeFactor = THREE.MathUtils.clamp(slopeDegrees / 90, 0, 1);
+      baseScale *= Math.max(0.15, 1 - slopeFactor * this.config.scaleBySlope);
     }
 
     const scale = new THREE.Vector3(baseScale, baseScale, baseScale);

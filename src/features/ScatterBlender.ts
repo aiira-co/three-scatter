@@ -11,6 +11,10 @@ export interface ScatterLayer {
     system: BaseScatterSystem;
     /** Base weight for this layer (0-1) */
     weight: number;
+    /** Base density captured when layer was added */
+    baseDensity: number;
+    /** Optional blend-mask channel associated with this layer */
+    channel?: 'r' | 'g' | 'b' | 'a';
 }
 
 /**
@@ -33,6 +37,8 @@ export class ScatterBlender extends THREE.Group {
     private scatterLayers: Map<string, ScatterLayer> = new Map();
     private blendMask: THREE.Texture | null = null;
     private blendMaskData: Uint8Array | null = null;
+    private blendMaskWidth = 0;
+    private blendMaskHeight = 0;
     private worldBounds: THREE.Box2;
     private updateInterval: number;
     private frameCount: number = 0;
@@ -63,6 +69,7 @@ export class ScatterBlender extends THREE.Group {
         }
 
         this.isInitialized = true;
+        this.applyBlendMaskToLayers();
     }
 
     /**
@@ -78,16 +85,56 @@ export class ScatterBlender extends THREE.Group {
         canvas.height = img.height;
         const ctx = canvas.getContext('2d')!;
         ctx.drawImage(img, 0, 0);
+        this.blendMaskWidth = canvas.width;
+        this.blendMaskHeight = canvas.height;
         this.blendMaskData = new Uint8Array(ctx.getImageData(0, 0, canvas.width, canvas.height).data);
+        if (this.isInitialized) {
+            this.applyBlendMaskToLayers();
+        }
+    }
+
+    /**
+     * Push loaded blend-mask pixels into every layer that specified a channel.
+     */
+    applyBlendMaskToLayers(): void {
+        if (!this.blendMaskData || this.blendMaskWidth <= 0 || this.blendMaskHeight <= 0) return;
+
+        for (const layer of this.scatterLayers.values()) {
+            if (!layer.channel) continue;
+            const sysAny = layer.system as any;
+            if (!sysAny.config.densityMap) {
+                sysAny.config.densityMap = {
+                    channel: layer.channel,
+                    worldBounds: this.worldBounds.clone(),
+                    multiplier: 1,
+                };
+            } else {
+                sysAny.config.densityMap.channel = layer.channel;
+                sysAny.config.densityMap.worldBounds = this.worldBounds.clone();
+            }
+            if (sysAny.isInitialized) {
+                layer.system.setDensityMapImageData({
+                    data: new Uint8ClampedArray(this.blendMaskData),
+                    width: this.blendMaskWidth,
+                    height: this.blendMaskHeight,
+                } as ImageData);
+            }
+        }
     }
 
     /**
      * Add a scatter layer
      */
-    addLayer(name: string, system: BaseScatterSystem, weight: number = 1.0): void {
-        this.scatterLayers.set(name, { name, system, weight });
+    addLayer(name: string, system: BaseScatterSystem, weight: number = 1.0, channel?: 'r' | 'g' | 'b' | 'a'): void {
+        const clampedWeight = Math.max(0, Math.min(1, weight));
+        const baseDensity = Number((system as any).config?.density ?? 1);
+        this.scatterLayers.set(name, { name, system, weight: clampedWeight, baseDensity, channel });
+        if (clampedWeight !== 1.0) {
+            system.setDensity(baseDensity * clampedWeight);
+        }
         if (this.isInitialized) {
             this.add(system);
+            this.applyBlendMaskToLayers();
         }
     }
 
@@ -116,6 +163,7 @@ export class ScatterBlender extends THREE.Group {
         const layer = this.scatterLayers.get(name);
         if (layer) {
             layer.weight = Math.max(0, Math.min(1, weight));
+            layer.system.setDensity(layer.baseDensity * layer.weight);
         }
     }
 

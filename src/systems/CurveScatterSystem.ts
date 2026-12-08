@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BaseScatterSystem, BaseScatterConfig, ChunkData } from '../core';
+import { BaseScatterSystem, BaseScatterConfig, ChunkData, SurfaceSampler } from '../core';
 import { SeededRandom } from '../utils';
 
 /**
@@ -18,6 +18,8 @@ export interface CurveScatterConfig extends BaseScatterConfig {
   offsetRange?: [number, number];
   /** Distribution width perpendicular to curve */
   width?: number;
+  /** Optional surface sampler to project curve instances onto terrain/mesh height */
+  surfaceSampler?: SurfaceSampler;
 }
 
 /**
@@ -32,6 +34,7 @@ export class CurveScatterSystem extends BaseScatterSystem {
   private spacing?: number;
   private offsetRange?: [number, number];
   private width?: number;
+  private surfaceSampler?: SurfaceSampler;
 
   constructor(config: CurveScatterConfig) {
     super(config);
@@ -41,6 +44,7 @@ export class CurveScatterSystem extends BaseScatterSystem {
     this.spacing = config.spacing;
     this.offsetRange = config.offsetRange;
     this.width = config.width;
+    this.surfaceSampler = config.surfaceSampler;
 
     this.init();
   }
@@ -141,7 +145,18 @@ export class CurveScatterSystem extends BaseScatterSystem {
           position.add(perpendicular.multiplyScalar(offset));
         }
 
-        if (!this.shouldPlaceInstance(position.x, position.z, chunk.noiseGenerator!, rng)) {
+        let slope = 0;
+        if (this.surfaceSampler) {
+          const sampled = this.surfaceSampler(position.x, position.z);
+          if (!sampled) continue;
+          position.y = sampled.y;
+          if (sampled.normal) {
+            slope = THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(sampled.normal.y, -1, 1)));
+          }
+        }
+
+        const weight = this.evaluatePlacementWeight(position.x, position.y, position.z, slope, chunk.noiseGenerator!);
+        if (!this.passesPlacementWeight(weight, position.x, position.z, rng)) {
           continue;
         }
 

@@ -10,7 +10,11 @@ export type {
   LODLevel,
   LODConfig,
   DensityMapConfig,
-  ChunkRetentionConfig
+  ChunkRetentionConfig,
+  PlacementBandConfig,
+  ProximityMaskConfig,
+  SurfaceSampleResult,
+  SurfaceSampler,
 } from './core';
 
 // Systems
@@ -46,12 +50,24 @@ export {
   clampNormalTilt,
   composeAlignedYaw,
   violatesMinSpacing,
+  evaluatePlacementBand,
+  evaluateProximityMasks,
+  extractAlphaContours,
+  buildOpacityCutoutGeometry,
+  cutMeshByOpacityMask,
+  bleedTransparentEdgeColors,
 } from './utils';
 
 export type {
   ScatterSaveData,
   SerializedScatterConfig,
-  SerializedInstance
+  SerializedInstance,
+  AlphaMaskImageData,
+  UVPoint,
+  OpacityCutoutProjection,
+  OpacityCutoutOptions,
+  OpacityCutoutResult,
+  CutMeshByOpacityOptions,
 } from './utils';
 
 // Features

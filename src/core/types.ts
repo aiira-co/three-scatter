@@ -92,6 +92,36 @@ export interface DensityMapConfig {
 }
 
 /**
+ * Soft-edged min/max acceptance window.
+ */
+export interface PlacementBandConfig {
+  min: number;
+  max: number;
+  /** Transition width on each side in the same units as min/max (0 = hard cut). */
+  feather?: number;
+}
+
+/**
+ * Spatial proximity mask around points, polylines, or bounding boxes.
+ */
+export interface ProximityMaskConfig {
+  /** 'exclude' clears instances inside radius; 'include' keeps instances only inside radius. */
+  mode: 'exclude' | 'include';
+  points?: THREE.Vector3[];
+  polyline?: THREE.Vector3[];
+  bounds?: THREE.Box3[];
+  radius: number;
+  falloff?: number;
+}
+
+export interface SurfaceSampleResult {
+  y: number;
+  normal?: THREE.Vector3;
+}
+
+export type SurfaceSampler = (x: number, z: number) => SurfaceSampleResult | null;
+
+/**
  * Base configuration shared by all scatter systems
  */
 export interface BaseScatterConfig {
@@ -137,14 +167,27 @@ export interface BaseScatterConfig {
    * leave the view frustum. Off by default.
    */
   chunkRetention?: ChunkRetentionConfig;
+  /** Optional height window (world Y / terrain height) with feathered edges. */
+  heightRange?: PlacementBandConfig;
+  /** Optional slope window (degrees from world up) with feathered edges. */
+  slopeRange?: PlacementBandConfig;
+  /** Optional proximity exclusion/inclusion masks around scene points, paths, or bounds. */
+  proximityMasks?: ProximityMaskConfig[];
+  /** Scale falloff near mask/band/proximity borders (0 = uniform, 1 = strong shrink at low weight). */
+  scaleByDensity?: number;
+  /** Scale falloff on steeper slopes (0 = uniform, 1 = shrink up to 85% at 90 degrees). */
+  scaleBySlope?: number;
 }
 
 /**
  * Required version of BaseScatterConfig with all optional fields filled
  */
-export type RequiredScatterConfig = Required<Omit<BaseScatterConfig, 'events' | 'chunkRetention'>> & {
+export type RequiredScatterConfig = Required<Omit<BaseScatterConfig, 'events' | 'chunkRetention' | 'heightRange' | 'slopeRange' | 'proximityMasks'>> & {
   noiseDistribution: Required<NoiseDistributionConfig>;
   events: ScatterEvents;
   chunkRetention?: ChunkRetentionConfig;
+  heightRange?: PlacementBandConfig;
+  slopeRange?: PlacementBandConfig;
+  proximityMasks?: ProximityMaskConfig[];
 };
 

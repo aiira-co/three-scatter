@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BaseScatterSystem, BaseScatterConfig, ChunkData } from '../core';
+import { BaseScatterSystem, BaseScatterConfig, ChunkData, SurfaceSampler } from '../core';
 import { SeededRandom } from '../utils';
 
 /**
@@ -16,6 +16,8 @@ export interface GridScatterConfig extends BaseScatterConfig {
   randomOffset?: number;
   /** Function to determine if a cell should be skipped */
   skipPattern?: (x: number, z: number) => boolean;
+  /** Optional surface sampler to snap grid cells to terrain/mesh height & normal */
+  surfaceSampler?: SurfaceSampler;
 }
 
 /**
@@ -27,6 +29,7 @@ export class GridScatterSystem extends BaseScatterSystem {
   private center: THREE.Vector3;
   private randomOffset: number;
   private skipPattern?: (x: number, z: number) => boolean;
+  private surfaceSampler?: SurfaceSampler;
 
   constructor(config: GridScatterConfig) {
     super(config);
@@ -35,6 +38,7 @@ export class GridScatterSystem extends BaseScatterSystem {
     this.center = config.center ?? new THREE.Vector3(0, 0, 0);
     this.randomOffset = config.randomOffset ?? 0.3;
     this.skipPattern = config.skipPattern;
+    this.surfaceSampler = config.surfaceSampler;
 
     this.init();
   }
@@ -125,16 +129,34 @@ export class GridScatterSystem extends BaseScatterSystem {
 
         if (!chunkBounds.containsPoint(position)) continue;
 
+        let normal: THREE.Vector3 | undefined;
+        let slope = 0;
+        if (this.surfaceSampler) {
+          const sampled = this.surfaceSampler(x, z);
+          if (!sampled) continue;
+          position.y = sampled.y;
+          if (sampled.normal) {
+            normal = sampled.normal.clone().normalize();
+            slope = THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(normal.y, -1, 1)));
+          }
+        }
+
+        const weight = this.evaluatePlacementWeight(x, position.y, z, slope, chunk.noiseGenerator!);
+        if (!this.passesPlacementWeight(weight, x, z, rng)) continue;
+
         const instanceId = this.instancePool.acquire();
         if (instanceId === null) break;
 
-        const rotation = new THREE.Euler(0, rng.range(...this.config.rotationRange), 0);
-        const baseScale = rng.range(...this.config.scaleRange);
-        const scale = new THREE.Vector3(baseScale, baseScale, baseScale);
+        const transform = this.createInstanceTransform(
+          position,
+          rng,
+          normal,
+          chunk.noiseGenerator ?? undefined,
+          weight,
+          slope,
+        );
 
-        position.y += this.config.heightOffset;
-
-        this.converter.setInstanceTransform(instanceId, position, rotation, scale);
+        this.converter.setInstanceTransform(instanceId, transform.position, transform.rotation, transform.scale);
         chunk.instances.push(instanceId);
       }
     }
