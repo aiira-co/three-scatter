@@ -1,5 +1,5 @@
 export { HeightmapScatterSystem } from './HeightmapScatterSystem';
-export type { HeightmapScatterConfig } from './HeightmapScatterSystem';
+export type { HeightmapScatterConfig, HeightmapScatterPlacement } from './HeightmapScatterSystem';
 
 export { MeshScatterSystem } from './MeshScatterSystem';
 export type { MeshScatterConfig } from './MeshScatterSystem';

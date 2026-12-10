@@ -39,6 +39,14 @@ export interface HeightmapScatterConfig extends BaseScatterConfig {
   scatterSpaceInverse?: THREE.Matrix4;
 }
 
+/** One instance as {@link HeightmapScatterSystem.collectPlacements} reports it, in world space. */
+export interface HeightmapScatterPlacement {
+  chunkKey: string;
+  position: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+  scale: THREE.Vector3;
+}
+
 /**
  * Scatter system using heightmap textures for terrain-based distribution
  */
@@ -60,6 +68,8 @@ export class HeightmapScatterSystem extends BaseScatterSystem {
   private scatterSpaceInverse: THREE.Matrix4 | null = null;
   /** Points for this update, including chunks that are not resident. Load order must not change them. */
   private _placementMemo = new Map<string, { x: number; z: number }[]>();
+  /** Set while {@link collectPlacements} runs: candidates ignore the camera's density LOD. */
+  private _collectingFullDensity = false;
 
   constructor(config: HeightmapScatterConfig) {
     super(config);
@@ -254,6 +264,114 @@ export class HeightmapScatterSystem extends BaseScatterSystem {
   }
 
   /**
+   * Every instance this system places inside `bounds` (world XZ), whether or not its chunk is
+   * resident. Same points, heights, rotations and scales as streaming produces, from the same code,
+   * so a caller can plan around instances the camera has not reached yet: grass clearings, navmesh
+   * obstacles. Two things streaming does are left out: the camera's density LOD (this is the full
+   * set) and the instance pool's cap. Transforms are in world space, before `scatterSpaceInverse`.
+   */
+  collectPlacements(bounds?: { minX: number; maxX: number; minZ: number; maxZ: number }): HeightmapScatterPlacement[] {
+    const chunkSize = this.config.chunkSize;
+    const placements: HeightmapScatterPlacement[] = [];
+    if (!(chunkSize > 0) || !(this.config.density > 0)) {
+      return placements;
+    }
+    const worldMinX = this.worldOrigin.x;
+    const worldMinZ = this.worldOrigin.y;
+    const worldMaxX = worldMinX + this.worldSizeX;
+    const worldMaxZ = worldMinZ + this.worldSizeZ;
+    const minX = Math.max(worldMinX, bounds?.minX ?? worldMinX);
+    const maxX = Math.min(worldMaxX, bounds?.maxX ?? worldMaxX);
+    const minZ = Math.max(worldMinZ, bounds?.minZ ?? worldMinZ);
+    const maxZ = Math.min(worldMaxZ, bounds?.maxZ ?? worldMaxZ);
+    if (maxX < minX || maxZ < minZ) {
+      return placements;
+    }
+
+    // Streaming's memo may hold LOD-thinned candidates; keep this pass's points apart from it.
+    const streamingMemo = this._placementMemo;
+    this._placementMemo = new Map();
+    this._collectingFullDensity = true;
+    try {
+      // The same chunk grid as updateChunks: cells on multiples of chunkSize, centred half a cell in.
+      const startX = Math.floor(minX / chunkSize) * chunkSize;
+      const endX = Math.ceil(maxX / chunkSize) * chunkSize;
+      const startZ = Math.floor(minZ / chunkSize) * chunkSize;
+      const endZ = Math.ceil(maxZ / chunkSize) * chunkSize;
+      for (let x = startX; x <= endX; x += chunkSize) {
+        for (let z = startZ; z <= endZ; z += chunkSize) {
+          const centerX = x + chunkSize / 2;
+          const centerZ = z + chunkSize / 2;
+          if (centerX < worldMinX || centerX > worldMaxX || centerZ < worldMinZ || centerZ > worldMaxZ) continue;
+          this._collectChunkPlacements(centerX, centerZ, minX, maxX, minZ, maxZ, placements);
+        }
+      }
+    } finally {
+      this._collectingFullDensity = false;
+      this._placementMemo = streamingMemo;
+    }
+    return placements;
+  }
+
+  /**
+   * World height and normal of the surface instances stand on, or null outside the heightmap. The
+   * height includes `heightOffset`, as instance positions do.
+   */
+  sampleSurface(x: number, z: number, normalTarget = new THREE.Vector3()): { y: number; normal: THREE.Vector3 } | null {
+    const height = this.sampleHeight(x, z);
+    if (height === null) return null;
+    normalTarget.copy(this.sampleNormal(x, z));
+    return { y: height + this.config.heightOffset, normal: normalTarget };
+  }
+
+  /** populateChunk without the pool: the transforms it would write, in the same order. */
+  private _collectChunkPlacements(
+    centerX: number,
+    centerZ: number,
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+    out: HeightmapScatterPlacement[],
+  ): void {
+    const local = this._acceptedPoints(centerX, centerZ);
+    if (local.length === 0) return;
+    const chunkSeed = this._chunkSeed(centerX, centerZ);
+    const noise = new PerlinNoise(chunkSeed);
+    const transformRng = new SeededRandom((chunkSeed ^ 0x85ebca6b) >>> 0);
+    const needsWeightForScale = this.config.scaleByDensity > 0;
+    const needsSlope = this.config.alignToNormal || this.config.scaleBySlope > 0 || needsWeightForScale;
+    const chunkKey = this.getChunkKey(centerX, centerZ);
+
+    for (const point of local) {
+      const height = this.sampleHeight(point.x, point.z);
+      if (height === null) continue;
+      const normal = needsSlope ? this.sampleNormal(point.x, point.z) : new THREE.Vector3(0, 1, 0);
+      const slope = (this.config.scaleBySlope > 0 || needsWeightForScale) ? this.calculateSlope(normal) : 0;
+      const placementWeight = needsWeightForScale
+        ? this.evaluatePlacementWeight(point.x, height, point.z, slope, noise)
+        : 1;
+      // Always draw the transform, in or out of bounds, so the random stream stays aligned with
+      // populateChunk's.
+      const transform = this.createInstanceTransform(
+        new THREE.Vector3(point.x, height, point.z),
+        transformRng,
+        normal,
+        noise,
+        placementWeight,
+        slope,
+      );
+      if (point.x < minX || point.x > maxX || point.z < minZ || point.z > maxZ) continue;
+      out.push({
+        chunkKey,
+        position: transform.position,
+        quaternion: new THREE.Quaternion().setFromEuler(transform.rotation),
+        scale: transform.scale,
+      });
+    }
+  }
+
+  /**
    * Yield to full-density local candidates from earlier neighboring chunks.
    * Neighbors do not resolve their own neighbors here: even a candidate which
    * later loses a border conflict reserves its space. This conservative border
@@ -292,7 +410,9 @@ export class HeightmapScatterSystem extends BaseScatterSystem {
     const maxZ = centerZ + halfSize;
     const accepted: { x: number; z: number }[] = [];
 
-    const lodMultiplier = this.config.minSpacing > 0 ? 1 : this.getLODDensityMultiplier(centerX, centerZ);
+    const lodMultiplier = this.config.minSpacing > 0 || this._collectingFullDensity
+      ? 1
+      : this.getLODDensityMultiplier(centerX, centerZ);
     const targetCount = Math.floor(chunkSize * chunkSize * this.config.density * lodMultiplier);
     const maxAttempts = targetCount * 3;
     const minSpacing = this.config.minSpacing;

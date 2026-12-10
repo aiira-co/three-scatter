@@ -31,6 +31,7 @@ export {
 
 export type {
   HeightmapScatterConfig,
+  HeightmapScatterPlacement,
   MeshScatterConfig,
   CurveScatterConfig,
   VolumeScatterConfig,
